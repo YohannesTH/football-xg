@@ -1,0 +1,5 @@
+model,log_loss,brier,roc_auc
+Baseline (distance + angle),0.2787,0.0781,0.7335
+Logistic regression (all features),0.2525,0.071,0.7979
+Gradient boosting,0.2535,0.071,0.7927
+StatsBomb xG (reference),0.2522,0.0703,0.7959
