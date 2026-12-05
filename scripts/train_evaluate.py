@@ -10,7 +10,9 @@ import pandas as pd  # noqa: E402
 from xg.config import REPORTS_DIR, ROOT  # noqa: E402
 from xg.data import load_all_shots  # noqa: E402
 from xg.evaluate import (  # noqa: E402
-    plot_calibration, plot_team_over_under, plot_xg_map, score, team_over_under,
+    fit_finishing_prior, player_finishing, plot_calibration,
+    plot_player_finishing, plot_team_over_under, plot_xg_map, score,
+    team_over_under,
 )
 from xg.features import build_features, build_target, filter_shots  # noqa: E402
 from xg.model import MODELS, out_of_fold_predictions  # noqa: E402
@@ -51,6 +53,15 @@ def main() -> None:
     n_nominal = int((table["p_value"] < 0.05).sum())
     n_fdr = int((table["p_adj"] < 0.05).sum())
     print(f"\nTeams with p < 0.05: {n_nominal}/{len(table)} nominal, {n_fdr}/{len(table)} after BH correction")
+
+    _, prior_xg = fit_finishing_prior(shots, oof[best])
+    players = player_finishing(shots, oof[best], prior_xg=prior_xg)
+    players.to_csv(REPORTS_DIR / "player_finishing.csv")
+    plot_player_finishing(players, prior_xg=prior_xg)
+    print(f"\nPlayer finishing Empirical Bayes prior k = {prior_xg:.2f} xG")
+    print("Top/bottom shrunk finishers (all players):")
+    print(players.head(5).to_string())
+    print(players.tail(5).to_string())
 
     # Fit the final model on all data for later use.
     (ROOT / "models").mkdir(exist_ok=True)

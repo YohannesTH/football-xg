@@ -152,3 +152,174 @@ def plot_team_over_under(table: pd.DataFrame, title: str, path=FIGURES_DIR / "te
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
+
+
+def _aggregate_players(shots: pd.DataFrame, xg: np.ndarray) -> pd.DataFrame:
+    """Aggregate shots, goals, expected goals and Poisson-binomial variance per player."""
+    p = np.clip(np.asarray(xg, dtype=float), 0.0, 1.0)
+    df = pd.DataFrame({
+        "player": shots["player"].to_numpy(),
+        "goal": (shots["shot_outcome"] == "Goal").astype(int).to_numpy(),
+        "xg": p,
+        "xg_var": p * (1.0 - p),
+    })
+    return df.groupby("player").agg(
+        shots=("goal", "size"),
+        goals=("goal", "sum"),
+        xg=("xg", "sum"),
+        _xg_var=("xg_var", "sum"),
+    )
+
+
+def fit_finishing_prior(
+    shots: pd.DataFrame, xg: np.ndarray, center_at_one: bool = True
+) -> tuple[float, float]:
+    """Estimate Gamma(alpha, beta) prior parameters for player finishing multipliers.
+
+    Uses variance-adjusted empirical Bayes (method of moments) across all players:
+        E[(G_j - E_j)^2] = V_j + Var(theta) * E_j^2
+    where E_j = sum(p_i) is total expected goals and V_j = sum(p_i * (1 - p_i)) is the
+    Poisson-binomial shot variance. Accounting for V_j < E_j prevents the underdispersion
+    bias of a naive Poisson-Gamma marginal MLE.
+
+    Returns (alpha, beta) where beta = 1 / Var(theta) acts as prior pseudo-xG and
+    alpha = mu_0 * beta (with mu_0 = 1.0 when center_at_one=True).
+    """
+    if len(shots) == 0:
+        raise ValueError("Cannot estimate prior from an empty shot frame.")
+    agg = _aggregate_players(shots, xg)
+    G = agg["goals"].to_numpy(dtype=float)
+    E = agg["xg"].to_numpy(dtype=float)
+    V = agg["_xg_var"].to_numpy(dtype=float)
+    denom = float(np.sum(E**2))
+    if denom <= 0:
+        raise ValueError("Cannot estimate prior without positive expected goals.")
+
+    mu_0 = 1.0 if center_at_one else float(np.sum(G) / np.sum(E))
+    excess_var = float(np.sum((G - mu_0 * E) ** 2 - V)) / denom
+    if excess_var <= 0:
+        return (float("inf"), float("inf"))
+    beta = (mu_0**2) / excess_var
+    alpha = mu_0 * beta
+    return (alpha, beta)
+
+
+def player_finishing(
+    shots: pd.DataFrame,
+    xg: np.ndarray,
+    prior_xg: float | None = None,
+    min_shots: int = 1,
+) -> pd.DataFrame:
+    """Empirical Bayes Gamma-Poisson finishing multipliers per player.
+
+    Models player j's goals as Poisson(theta_j * E_j) with conjugate prior
+    theta_j ~ Gamma(alpha, beta), yielding posterior mean (alpha + G_j) / (beta + E_j)
+    and shrinkage weight beta / (beta + E_j) pulling low-volume players toward 1.
+
+    If prior_xg is None, (alpha, beta) are estimated across all players before applying
+    min_shots so filtering does not bias the prior.
+    """
+    if prior_xg is None:
+        alpha, beta = fit_finishing_prior(shots, xg, center_at_one=True)
+    else:
+        if prior_xg <= 0:
+            raise ValueError("prior_xg must be positive.")
+        alpha, beta = float(prior_xg), float(prior_xg)
+
+    out = _aggregate_players(shots, xg).drop(columns=["_xg_var"])
+    G = out["goals"].to_numpy(dtype=float)
+    E = out["xg"].to_numpy(dtype=float)
+    out["goals_minus_xg"] = G - E
+
+    raw = np.full(len(out), np.nan, dtype=float)
+    np.divide(G, E, out=raw, where=E > 0)
+    out["raw_multiplier"] = raw
+
+    if math.isinf(beta):
+        out["shrunk_multiplier"] = 1.0
+        out["shrinkage_weight"] = 1.0
+        out["posterior_sd"] = 0.0
+    else:
+        out["shrunk_multiplier"] = (alpha + G) / (beta + E)
+        out["shrinkage_weight"] = beta / (beta + E)
+        out["posterior_sd"] = np.sqrt(alpha + G) / (beta + E)
+
+    if min_shots > 1:
+        out = out.loc[out["shots"] >= min_shots]
+    out = out.sort_values("shrunk_multiplier", ascending=False)
+    return out.round({
+        "xg": 2,
+        "goals_minus_xg": 2,
+        "raw_multiplier": 3,
+        "shrunk_multiplier": 3,
+        "shrinkage_weight": 3,
+        "posterior_sd": 3,
+    })
+
+
+def plot_player_finishing(
+    table: pd.DataFrame,
+    prior_xg: float | None = None,
+    min_shots: int = 20,
+    path=FIGURES_DIR / "player_finishing.png",
+) -> None:
+    """Compare raw goals/xG against Empirical Bayes shrunk multipliers by shot volume."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sub = table.loc[table["shots"] >= min_shots].dropna(subset=["raw_multiplier"]).copy()
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for _, row in sub.iterrows():
+        ax.plot(
+            [row["shots"], row["shots"]],
+            [row["raw_multiplier"], row["shrunk_multiplier"]],
+            color="#bdc3c7",
+            lw=0.8,
+            zorder=1,
+        )
+    ax.scatter(
+        sub["shots"], sub["raw_multiplier"],
+        s=22, color="#7f8c8d", alpha=0.55, label="Raw (goals / xG)", zorder=2,
+    )
+    ax.scatter(
+        sub["shots"], sub["shrunk_multiplier"],
+        s=28, color="#1f77b4", alpha=0.9, label="Posterior mean (shrunk)", zorder=3,
+    )
+    ax.axhline(1.0, color="black", ls="--", lw=1.0, label="Average finishing (1.0)")
+
+    if not sub.empty:
+        highlights = pd.concat([
+            sub.nlargest(1, "shots"),
+            sub.nlargest(2, "shrunk_multiplier"),
+            sub.nsmallest(1, "shrunk_multiplier"),
+            sub.nlargest(1, "raw_multiplier"),
+        ])
+        highlights = highlights[~highlights.index.duplicated(keep="first")]
+        for name, row in highlights.iterrows():
+            parts = str(name).split()
+            if len(parts) >= 4 and parts[-2].lower() in {"del", "da", "de", "dos"}:
+                short_name = parts[-3]
+            else:
+                short_name = parts[-1]
+            use_raw = row["raw_multiplier"] > 2.0
+            y_val = row["raw_multiplier"] if use_raw else row["shrunk_multiplier"]
+            offset = (5, 4) if y_val >= 1.0 else (5, -10)
+            ax.annotate(
+                short_name,
+                xy=(row["shots"], y_val),
+                xytext=offset,
+                textcoords="offset points",
+                fontsize=8,
+                color="#2c3e50",
+            )
+        ax.set_xlim(left=max(0, sub["shots"].min() - 10), right=sub["shots"].max() * 1.12)
+
+    title = "Player finishing shrinkage (Gamma–Poisson empirical Bayes)"
+    if prior_xg is not None and math.isfinite(prior_xg):
+        title += f"\nPrior strength k = {prior_xg:.1f} xG (players with >= {min_shots} shots)"
+    ax.set_title(title)
+    ax.set_xlabel("Shots taken")
+    ax.set_ylabel("Finishing multiplier (goals / xG)")
+    ax.legend(loc="upper right", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
