@@ -83,15 +83,17 @@ pip install -r requirements.txt
 
 python scripts/download_data.py     # ~5 minutes the first time, cached afterwards
 python scripts/train_evaluate.py    # writes reports/ and models/
-pytest                              # unit tests for the geometry, features, and evaluation
+streamlit run app.py                # interactive tactical dashboard (shot maps, xG timeline, tables)
+pytest                              # unit tests for geometry, features, evaluation & dashboard
 ```
 
 ## Project structure
 
 ```
-src/xg/        config, data download, features, models, evaluation
+app.py         Streamlit tactical dashboard (shot maps, match xG timeline, over/under table)
+src/xg/        config, data download, features, models, evaluation, dashboard
 scripts/       download_data.py, train_evaluate.py
-tests/         unit tests for geometry, freeze-frame features, filtering, uncertainty & shrinkage
+tests/         unit tests for geometry, freeze-frame features, uncertainty, shrinkage & dashboard
 reports/       metrics.csv, team_over_under_premier_league.csv, player_finishing.csv, figures/
 ```
 
@@ -100,4 +102,4 @@ reports/       metrics.csv, team_over_under_premier_league.csv, player_finishing
 - Only on-ball event data: no off-ball movement, pace of play or shooter ability beyond what the shot context reveals.
 - Competitions mix league and tournament football with different styles and quality; adding a competition feature or fitting league-specific models would be a natural extension.
 - Empirical Bayes confirms that true per-player finishing differences are small ($\text{SD} \approx 8\%$); multi-season shot histories are required before individual players can escape heavy shrinkage toward `1.0`.
-- Next: a tactical dashboard for one team using the same shot data (shot maps, xG timeline).
+- Next: expand `app.py` with pass/carry progressions into the box and shot-creation chains from the same StatsBomb event feed.
